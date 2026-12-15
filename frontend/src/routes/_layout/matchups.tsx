@@ -37,6 +37,9 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { useLeague } from "@/contexts/LeagueContext"
 import {
   type ChampionshipResponse,
+  type ClinchEvent,
+  type ClinchPath,
+  type ClinchResponse,
   type ClinchTeam,
   type LineupOptionsResponse,
   type LiveWinProbTeam,
@@ -472,77 +475,458 @@ function WhatIfTab({ leagueId, week }: TabProps) {
 
 // ---- #63 Clinch scenarios --------------------------------------------------
 
-function StatusBadge({ status }: { status: ClinchTeam["status"] }) {
-  const map = {
-    clinched: { label: "Clinched", cls: "bg-emerald-500/15 text-emerald-500" },
-    eliminated: {
-      label: "Eliminated",
-      cls: "bg-destructive/15 text-destructive",
-    },
-    in_contention: {
-      label: "In the hunt",
-      cls: "bg-amber-500/15 text-amber-500",
-    },
-  } as const
-  const m = map[status]
+const clinchStatusLabel: Record<ClinchTeam["status"], string> = {
+  clinched: "Clinched",
+  eliminated: "Eliminated",
+  in_contention: "In contention",
+  unknown: "Unverified",
+}
+
+function outcomeText(
+  event: ClinchEvent,
+  outcome: string,
+  selected: number,
+  name: (id: number) => string,
+) {
+  const a = event.roster_id
+  const b = event.opponent_roster_id
+  const verb = outcome === "W" ? "beats" : outcome === "L" ? "loses to" : "ties"
+  if (b == null) {
+    return `${a === selected ? "Your team" : name(a)} ${verb} the league median`
+  }
+  if (a === selected || b === selected) {
+    const opponent = name(a === selected ? b : a)
+    const win = a === selected ? outcome === "W" : outcome === "L"
+    return `${outcome === "T" ? "Tie" : win ? "Win" : "Lose"} against ${opponent}`
+  }
+  return outcome === "W"
+    ? `${name(a)} beats ${name(b)}`
+    : outcome === "L"
+      ? `${name(b)} beats ${name(a)}`
+      : `${name(a)} ties ${name(b)}`
+}
+
+function scoreThreshold(difference: number, metric: "score" | "allow") {
+  const gap = difference
+  const amount = Math.abs(gap).toFixed(2)
+  if (gap > 0) {
+    return metric === "score"
+      ? `Score more than ${amount} additional points above them`
+      : `Allow more than ${amount} additional points above them`
+  }
+  if (gap < 0) {
+    return metric === "score"
+      ? `They can outscore you by less than ${amount} additional points`
+      : `They can allow fewer than ${amount} more points than you`
+  }
+  return metric === "score"
+    ? "Score more additional points than them"
+    : "Allow more additional points than them"
+}
+
+function PathTiebreaker({
+  path,
+  data,
+  team,
+}: {
+  path: ClinchPath
+  data: ClinchResponse
+  team: ClinchTeam
+}) {
+  const byId = new Map(data.teams.map((t) => [t.roster_id, t]))
+  const tied = path.record_tied.flatMap((id) => {
+    const rival = byId.get(id)
+    return rival ? [rival] : []
+  })
+  const ahead = path.record_ahead.flatMap((id) => {
+    const rival = byId.get(id)
+    return rival ? [rival] : []
+  })
+  const ownDivisionTied = tied.filter((r) => r.division === team.division)
+  const ownDivisionAhead = ahead.some((r) => r.division === team.division)
+  const wildcardSlots = data.playoff_teams - data.division_count
+  const mustBeat = tied.length - (data.playoff_teams - ahead.length - 1)
+  const final = team.games_remaining === 0
   return (
-    <span
-      className={cn(
-        "rounded-full px-2 py-0.5 text-[11px] font-bold uppercase tracking-wide",
-        m.cls,
+    <div className="mt-3 space-y-2 border-t border-border pt-3 text-sm">
+      {data.division_count ? (
+        <>
+          {!ownDivisionAhead && (
+            <p>
+              Win your division by ranking ahead of{" "}
+              {ownDivisionTied.map((r) => r.display_name).join(", ")} on the
+              tiebreakers below.
+            </p>
+          )}
+          {wildcardSlots > 0 && (
+            <p>
+              {ownDivisionAhead ? "Earn a wildcard" : "Or earn a wildcard"}:
+              after removing the highest-ranked team in each division, fewer
+              than {wildcardSlots} other teams may rank ahead of yours.{" "}
+              {ahead.length > 0
+                ? `Already ahead on record: ${ahead.map((r) => r.display_name).join(", ")}.`
+                : "No teams are ahead on record."}
+            </p>
+          )}
+        </>
+      ) : (
+        <p>
+          Rank ahead of at least{" "}
+          <strong>
+            {mustBeat} of {tied.length}
+          </strong>{" "}
+          {tied.length === 1 ? "team" : "teams"} tied on final record.
+        </p>
       )}
-    >
-      {m.label}
-    </span>
+      {final ? (
+        <p className="text-muted-foreground">
+          Regular-season scores are final; compare the listed totals. A tie in
+          both points for and points against is unresolved by the automatic
+          standings.
+        </p>
+      ) : (
+        <p className="text-muted-foreground">
+          Required scoring changes from{" "}
+          {data.live_week ? "the live scores shown" : "completed standings"}. If
+          final points for are equal, higher points against wins the tiebreaker.
+        </p>
+      )}
+      <ul className="divide-y divide-border">
+        {tied.map((r) => (
+          <li key={r.roster_id} className="py-2">
+            <p className="font-semibold">
+              {r.display_name}
+              {data.division_count ? ` · Division ${r.division}` : ""}
+            </p>
+            {final ? (
+              <p className="text-muted-foreground">
+                PF {team.points_for.toFixed(2)} vs {r.points_for.toFixed(2)}; PA{" "}
+                {team.points_against.toFixed(2)} vs{" "}
+                {r.points_against.toFixed(2)} (yours vs theirs).
+              </p>
+            ) : (
+              <>
+                <p>
+                  {scoreThreshold(
+                    data.score_thresholds.find(
+                      (threshold) => threshold.roster_id === r.roster_id,
+                    )?.pf_delta_to_tie ??
+                      r.reference_points_for - team.reference_points_for,
+                    "score",
+                  )}{" "}
+                  to win on PF.
+                </p>
+                <p className="text-muted-foreground">
+                  If PF finishes equal:{" "}
+                  {scoreThreshold(
+                    data.score_thresholds.find(
+                      (threshold) => threshold.roster_id === r.roster_id,
+                    )?.pa_delta_to_tie ??
+                      r.reference_points_against -
+                        team.reference_points_against,
+                    "allow",
+                  )}{" "}
+                  to win on PA. If both totals are equal, seeding remains
+                  unresolved.
+                </p>
+              </>
+            )}
+          </li>
+        ))}
+      </ul>
+    </div>
   )
 }
 
-function ClinchTab({ leagueId, week }: TabProps) {
-  const { data, isLoading, isError, error } = useQuery({
-    queryKey: ["matchup-clinch", leagueId, week],
-    queryFn: () => MatchupService.getClinchScenarios(leagueId, week),
+function ClinchTab({
+  leagueId,
+  week,
+  rosterId,
+  onRosterChange,
+}: TabProps & { rosterId?: number; onRosterChange: (id: number) => void }) {
+  const [visibleCount, setVisibleCount] = useState(6)
+  const { data, isLoading, isError, error, isFetching, refetch } = useQuery({
+    queryKey: ["matchup-clinch", leagueId, week, rosterId],
+    queryFn: () => MatchupService.getClinchScenarios(leagueId, week, rosterId),
     enabled: !!leagueId,
     retry: false,
+    placeholderData: (previous) => previous,
+    refetchInterval: week == null ? 60_000 : false,
   })
   if (isLoading) return <LoadingState />
   if (isError) return <ErrorState message={(error as Error)?.message} />
   if (!data) return null
+  const team = data.teams.find((t) => t.roster_id === data.selected_roster_id)
+  const name = (id: number) =>
+    data.teams.find((t) => t.roster_id === id)?.display_name ?? `Team ${id}`
+  const changingTeam = rosterId != null && data.selected_roster_id !== rosterId
+  const liveEvents = data.events.filter(
+    (event) =>
+      event.current_points != null && event.opponent_current_points != null,
+  )
   return (
-    <div className="flex flex-col gap-3">
-      <h3 className="text-lg font-black">
-        Clinch & Elimination · Top {data.playoff_teams} make the playoffs
-      </h3>
-      <div className="flex flex-col gap-1.5">
-        {data.teams.map((t, i) => (
-          <div
-            key={t.roster_id}
-            className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-card/60 px-3 py-2"
-          >
-            <div className="flex items-center gap-2 min-w-0">
-              <span className="w-5 shrink-0 text-sm font-black tabular-nums text-muted-foreground">
-                {i + 1}
-              </span>
-              <Avatar avatar={t.avatar} name={t.display_name} />
-              <span className="truncate font-semibold">{t.display_name}</span>
-            </div>
-            <div className="flex items-center gap-4 shrink-0 text-right text-sm tabular-nums">
-              <span className="hidden sm:inline text-muted-foreground">
-                {t.wins}-{t.losses}
-                {t.ties ? `-${t.ties}` : ""}
-              </span>
-              <span className="hidden md:inline text-muted-foreground">
-                max {t.max_possible_wins}W
-              </span>
-              {t.clinch_magic_number != null && (
-                <span className="text-xs text-muted-foreground">
-                  magic {t.clinch_magic_number}
-                </span>
-              )}
-              <StatusBadge status={t.status} />
-            </div>
-          </div>
-        ))}
+    <div className="flex flex-col gap-5">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <h3 className="text-xl font-black">What needs to happen</h3>
+          <p className="text-sm text-muted-foreground">
+            {data.playoff_teams} playoff spots · Week {data.playoff_start}{" "}
+            playoffs · Standings through{" "}
+            {data.through_week === 0
+              ? "preseason"
+              : `week ${data.through_week}`}
+          </p>
+        </div>
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={isFetching}
+          onClick={() => refetch()}
+        >
+          {isFetching ? "Updating…" : "Refresh"}
+        </Button>
       </div>
+      <div className="flex flex-col gap-1">
+        <label htmlFor="clinch-team" className="text-sm font-medium">
+          Your team
+        </label>
+        <Select
+          value={String(rosterId ?? data.selected_roster_id)}
+          onValueChange={(id) => {
+            onRosterChange(Number(id))
+            setVisibleCount(6)
+          }}
+        >
+          <SelectTrigger id="clinch-team" className="w-full sm:w-72">
+            <SelectValue placeholder="Choose a team" />
+          </SelectTrigger>
+          <SelectContent>
+            {data.teams.map((t) => (
+              <SelectItem key={t.roster_id} value={String(t.roster_id)}>
+                {t.display_name}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+      {changingTeam ? (
+        <LoadingState />
+      ) : (
+        team && (
+          <section className="space-y-4">
+            <div className="rounded-lg border border-border p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Avatar avatar={team.avatar} name={team.display_name} />
+                  <div>
+                    <p className="text-lg font-bold">{team.display_name}</p>
+                    {data.standings_complete && (
+                      <p className="text-sm tabular-nums text-muted-foreground">
+                        {team.wins}-{team.losses}
+                        {team.ties ? `-${team.ties}` : ""} ·{" "}
+                        {team.points_for.toFixed(2)} PF
+                      </p>
+                    )}
+                  </div>
+                </div>
+                <span className="font-semibold">
+                  {clinchStatusLabel[team.status]}
+                </span>
+              </div>
+              <p className="mt-3 text-sm">
+                {team.status === "clinched"
+                  ? "You qualify regardless of the remaining results and score tiebreakers."
+                  : team.status === "eliminated"
+                    ? "No feasible remaining result or score tiebreaker earns this team an automatic playoff spot."
+                    : team.status === "unknown"
+                      ? (team.status_reason ??
+                        data.analysis_reason ??
+                        "Qualification could not be verified.")
+                      : team.clinch_magic_number != null
+                        ? `Win at least ${team.clinch_magic_number} of your ${team.games_remaining} remaining games to guarantee a berth. Other qualification paths may also be available.`
+                        : team.games_remaining === 0
+                          ? "Your final record and score tiebreakers leave the playoff berth unresolved."
+                          : data.paths_complete
+                            ? "You still have a path to the playoffs. The conditions below show which results and tiebreakers qualify you."
+                            : "You still have a mathematical path to the playoffs."}
+              </p>
+              {team.if_scores_hold != null && (
+                <p className="mt-2 text-sm font-semibold">
+                  If live scores hold:{" "}
+                  {team.if_scores_hold === "clinched"
+                    ? "In the playoffs"
+                    : team.if_scores_hold === "eliminated"
+                      ? "Out of the playoffs"
+                      : "Tied at the cutoff"}
+                </p>
+              )}
+            </div>
+            {liveEvents.length > 0 && (
+              <div className="space-y-2">
+                <h4 className="font-semibold">
+                  Week {data.live_week} live scoreboard
+                </h4>
+                <p className="text-sm text-muted-foreground">
+                  Scores are provisional; any unresolved matchup can still end
+                  in a win, loss or tie.
+                </p>
+                <ul className="divide-y divide-border text-sm tabular-nums">
+                  {liveEvents.map((e) => (
+                    <li
+                      key={`${e.week}-${e.roster_id}`}
+                      className="flex flex-wrap items-center justify-between gap-2 py-2"
+                    >
+                      <span>
+                        {name(e.roster_id)} vs{" "}
+                        {name(e.opponent_roster_id as number)}
+                      </span>
+                      <span className="font-semibold">
+                        {e.current_points?.toFixed(2)} –{" "}
+                        {e.opponent_current_points?.toFixed(2)}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {!data.paths_complete && (
+              <p className="text-sm text-muted-foreground">
+                {data.path_reason ?? "Exact paths are not available."}
+              </p>
+            )}
+            {data.paths_complete &&
+              team.status !== "clinched" &&
+              data.paths.length > 0 && (
+                <div className="space-y-3">
+                  <h4 className="font-semibold">
+                    Qualification paths ({data.paths.length})
+                  </h4>
+                  <p className="text-sm text-muted-foreground">
+                    Any one complete path is sufficient if its score conditions
+                    are also met. These are conditions, not odds.
+                  </p>
+                  {data.paths.slice(0, visibleCount).map((path) => {
+                    const conditions = data.events
+                      .flatMap((event, i) =>
+                        path.outcomes[i] === "*"
+                          ? []
+                          : [{ event, outcome: path.outcomes[i], i }],
+                      )
+                      .sort((a, b) => {
+                        const isOwn = (e: ClinchEvent) =>
+                          e.roster_id === team.roster_id ||
+                          e.opponent_roster_id === team.roster_id
+                        return (
+                          Number(isOwn(b.event)) - Number(isOwn(a.event)) ||
+                          a.event.week - b.event.week ||
+                          a.i - b.i
+                        )
+                      })
+                    return (
+                      <article
+                        key={path.outcomes}
+                        className="rounded-lg border border-border p-4"
+                      >
+                        <p className="font-semibold">
+                          {path.qualification === "guaranteed"
+                            ? "Guaranteed with these results"
+                            : "Qualify on tiebreakers"}
+                        </p>
+                        {conditions.length > 0 ? (
+                          <ul className="mt-2 list-disc space-y-1 pl-5 text-sm">
+                            {conditions.map(({ event, outcome, i }) => (
+                              <li key={i}>
+                                Week {event.week}:{" "}
+                                {outcomeText(
+                                  event,
+                                  outcome,
+                                  team.roster_id,
+                                  name,
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        ) : (
+                          <p className="mt-2 text-sm">
+                            No additional matchup results required.
+                          </p>
+                        )}
+                        {path.outcomes.includes("*") && (
+                          <p className="mt-2 text-sm text-muted-foreground">
+                            All other results can vary.
+                          </p>
+                        )}
+                        {path.qualification === "tiebreaker" && (
+                          <PathTiebreaker path={path} data={data} team={team} />
+                        )}
+                      </article>
+                    )
+                  })}
+                  {visibleCount < data.paths.length && (
+                    <Button
+                      variant="outline"
+                      onClick={() => setVisibleCount((count) => count + 12)}
+                    >
+                      Show more paths ({data.paths.length - visibleCount}{" "}
+                      remaining)
+                    </Button>
+                  )}
+                </div>
+              )}
+          </section>
+        )
+      )}
+      <div className="space-y-2">
+        <h4 className="font-semibold">League qualification status</h4>
+        <div className="divide-y divide-border">
+          {data.teams.map((t) => (
+            <button
+              key={t.roster_id}
+              type="button"
+              aria-pressed={
+                t.roster_id === (rosterId ?? data.selected_roster_id)
+              }
+              onClick={() => {
+                onRosterChange(t.roster_id)
+                setVisibleCount(6)
+              }}
+              className={cn(
+                "flex w-full items-center justify-between gap-2 rounded-md px-2 py-2 text-left hover:bg-muted",
+                t.roster_id === (rosterId ?? data.selected_roster_id) &&
+                  "bg-muted",
+              )}
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <Avatar avatar={t.avatar} name={t.display_name} />
+                <span className="truncate font-semibold">{t.display_name}</span>
+              </span>
+              <span className="flex shrink-0 flex-wrap items-center justify-end gap-3 text-sm">
+                {data.standings_complete && (
+                  <span className="tabular-nums text-muted-foreground">
+                    {t.wins}-{t.losses}
+                    {t.ties ? `-${t.ties}` : ""}
+                  </span>
+                )}
+                <span>{clinchStatusLabel[t.status]}</span>
+              </span>
+            </button>
+          ))}
+        </div>
+      </div>
+      <p className="text-xs text-muted-foreground">
+        Automatic Sleeper seeding: overall record (ties count as half a win),
+        then points for, then higher points against.
+        {data.division_count > 0
+          ? " Each division winner receives an automatic berth."
+          : ""}
+        {data.median_enabled
+          ? " League-median games count toward the record."
+          : ""}{" "}
+        Scenarios use mathematically possible fantasy scores at two-decimal
+        precision, including score corrections; no player-level projections or
+        manual commissioner seeding. Exact score ties are unresolved. Live data
+        can be cached for up to five minutes.
+      </p>
     </div>
   )
 }
@@ -761,6 +1145,10 @@ interface TabProps {
 
 function Matchups() {
   const { activeLeagueId, hasLeague, selectedWeek } = useLeague()
+  // Remember team selection per league while navigating tabs and weeks.
+  const [clinchRosterByLeague, setClinchRosterByLeague] = useState<
+    Record<string, number>
+  >({})
   const week = selectedWeek ?? undefined
 
   return (
@@ -848,7 +1236,18 @@ function Matchups() {
                     <WhatIfTab leagueId={activeLeagueId} week={week} />
                   </TabsContent>
                   <TabsContent value="clinch">
-                    <ClinchTab leagueId={activeLeagueId} week={week} />
+                    <ClinchTab
+                      key={`${activeLeagueId}-${week ?? "live"}`}
+                      leagueId={activeLeagueId}
+                      week={week}
+                      rosterId={clinchRosterByLeague[activeLeagueId]}
+                      onRosterChange={(id) =>
+                        setClinchRosterByLeague((previous) => ({
+                          ...previous,
+                          [activeLeagueId]: id,
+                        }))
+                      }
+                    />
                   </TabsContent>
                   <TabsContent value="sim">
                     <SeasonSimTab leagueId={activeLeagueId} week={week} />

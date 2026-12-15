@@ -131,12 +131,16 @@ def post_what_if(body: WhatIfRequest) -> Any:
 def get_clinch_scenarios(
     league_id: str = Query(default=""),
     week: int | None = Query(default=None, ge=1, le=18),
+    roster_id: int | None = Query(default=None, ge=1),
 ) -> Any:
-    """#63 Tiebreaker, clinch and elimination scenario calculator."""
+    """#63 Exact qualification paths for a selected league roster."""
     lid = _resolve_league(league_id)
-    wk = _requested_week(lid, week)
     try:
-        return svc.clinch_scenarios(lid, wk)
+        # Unlike completed-week analytics, this endpoint must retain the
+        # distinction between a user-selected historical week and live scores.
+        return svc.clinch_scenarios(lid, week, roster_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001

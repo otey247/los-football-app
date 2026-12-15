@@ -26,6 +26,13 @@ from typing import Any
 import httpx
 
 from app.services import sleeper as svc
+from app.services.playoff_paths import (
+    AnalysisLimit,
+    Game,
+    ScenarioSolver,
+    Standing,
+    points,
+)
 from app.services.sleeper import (
     _collect_all_matchups,
     _resolve_result,
@@ -872,86 +879,266 @@ def _round_name(n_teams: int) -> str:
 # #63 Tiebreaker / clinch / elimination scenarios
 # ---------------------------------------------------------------------------
 
+def _scenario_week_pairs(
+    rows: list[dict[str, Any]], roster_ids: set[int], *, scores_required: bool
+) -> list[tuple[int, int, int | None, int | None]]:
+    """Validate completeness; never silently drop a game or count a bye as a tie."""
+    by_matchup: dict[int, list[tuple[int, int | None]]] = {}
+    seen: set[int] = set()
+    for row in rows:
+        rid = int(row["roster_id"])
+        mid = int(row["matchup_id"])
+        if rid not in roster_ids or rid in seen:
+            raise ValueError("Duplicate or unknown roster in schedule")
+        seen.add(rid)
+        value = row.get("custom_points")
+        if value is None:
+            value = row.get("points")
+        score = points(value) if value is not None else None
+        if scores_required and score is None:
+            raise ValueError("Completed matchup has a missing score")
+        by_matchup.setdefault(mid, []).append((rid, score))
+    if seen != roster_ids or any(len(pair) != 2 for pair in by_matchup.values()):
+        raise ValueError("Missing or incomplete matchup pairings")
+    pairs = []
+    for pair in by_matchup.values():
+        (a, sa), (b, sb) = sorted(pair)
+        pairs.append((a, b, sa, sb))
+    return sorted(pairs)
+
+
+def _clinch_cutoff(
+    league: dict[str, Any], state: dict[str, Any], requested: int | None,
+    playoff_start: int,
+) -> tuple[int, int | None]:
+    """Completed regular-season cutoff and optional provisional live NFL week.
+
+    last_scored_leg alone cannot safely identify an in-progress matchup.
+    Keep the current NFL week unresolved until the feed advances, regardless
+    of its scores. Completed/historical leagues use their own scoring cutoff.
+    """
+    settings = league.get("settings") or {}
+    same_season = not league.get("season") or str(league["season"]) == str(state.get("season"))
+    active = same_season and league.get("status") != "complete" and state.get("season_type", "regular") == "regular"
+    nfl_week = int(state.get("week") or 0)
+    last_scored = settings.get("last_scored_leg")
+    completed = int(last_scored) if last_scored is not None else (
+        max(0, nfl_week - 1) if active else 0
+    )
+    if league.get("status") == "complete":
+        completed = playoff_start - 1
+    elif active:
+        completed = min(completed, max(0, nfl_week - 1))
+    completed = max(0, min(completed, playoff_start - 1))
+    through = min(completed, requested) if requested is not None else completed
+    live = (
+        nfl_week if active and through < nfl_week < playoff_start
+        and (requested is None or requested >= nfl_week) else None
+    )
+    return through, live
+
+
 def clinch_scenarios(
-    league_id: str, current_week: int
+    league_id: str, current_week: int | None = None, roster_id: int | None = None
 ) -> dict[str, Any]:
-    """#63 Clinch/elimination status, magic numbers and best/worst-case finishes."""
+    """#63 Exact, team-specific playoff qualification paths on the real schedule.
+
+    The existing summary fields remain available for every team. Detailed paths
+    are for one selected roster (default: first team in contention), keeping
+    the response bounded and allowing the UI to switch teams on this endpoint.
+    """
     league = svc.get_league(league_id)
     rosters = svc.get_rosters(league_id)
     users = svc.get_users(league_id)
     rum = _roster_user_map(rosters, users)
-    roster_ids = [int(r["roster_id"]) for r in rosters]
-    all_matchups = _collect_all_matchups(league_id, current_week)
-    tw = _team_week_table(all_matchups)
+    ids = sorted(int(r["roster_id"]) for r in rosters)
+    if not ids or len(set(ids)) != len(ids):
+        raise ValueError("League has no valid roster list")
+    if roster_id is not None and roster_id not in ids:
+        raise ValueError("Roster is not in this league")
 
-    playoff_start, playoff_teams = _playoff_settings(league)
-    playoff_teams = min(playoff_teams, len(roster_ids))
-    standings = _standings(all_matchups, tw, roster_ids)
-    remaining = _remaining_schedule(league_id, current_week, playoff_start)
+    settings = league.get("settings") or {}
+    playoff_start = int(settings.get("playoff_week_start", 15))
+    playoff_teams = min(int(settings.get("playoff_teams", 6)), len(ids))
+    state = svc.get_nfl_state()
+    through, live_week = _clinch_cutoff(league, state, current_week, playoff_start)
+    league_start = max(1, int(settings.get("start_week") or 1))
+    median = bool(int(settings.get("league_average_match") or 0))
+    division_count = int(settings.get("divisions") or 0)
+    divisions = {
+        int(r["roster_id"]): int((r.get("settings") or {}).get("division") or 0)
+        for r in rosters
+    } if division_count else {}
+    standings = {rid: Standing() for rid in ids}
+    games: list[Game] = []
+    reason: str | None = None
+    history_complete = True
+    if division_count and (
+        set(divisions.values()) != set(range(1, division_count + 1))
+        or division_count > playoff_teams
+    ):
+        reason = "Division assignments or playoff settings are incomplete."
+    if playoff_teams <= 0 or not 2 <= playoff_start <= 19 or league_start >= playoff_start:
+        reason = "League playoff settings are invalid."
+    if settings.get("last_scored_leg") is None and league.get("status") != "complete":
+        reason = "The league has no confirmed completed-week cutoff."
 
-    games_left = dict.fromkeys(roster_ids, 0)
-    for pairs in remaining.values():
-        for a, b in pairs:
-            games_left[a] = games_left.get(a, 0) + 1
-            games_left[b] = games_left.get(b, 0) + 1
+    # Fetch every regular-season week (not the analytics window or the playoff
+    # schedule). A missing week must not masquerade as eliminated/clinched.
+    if reason is None:
+        for week in range(league_start, playoff_start):
+            try:
+                pairs = _scenario_week_pairs(
+                    svc.get_matchups(league_id, week), set(ids), scores_required=week <= through
+                )
+            except (httpx.HTTPError, KeyError, ValueError, TypeError):
+                reason = f"Week {week} matchup data is incomplete or unavailable."
+                if week <= through:
+                    history_complete = False
+                # Don't use a partially loaded schedule to make a verdict.
+                break
+            if week <= through:
+                scores: dict[int, int] = {}
+                for a, b, sa, sb in pairs:
+                    assert sa is not None and sb is not None
+                    scores[a], scores[b] = sa, sb
+                    result = 2 if sa > sb else 1 if sa == sb else 0
+                    standings[a].add_result(result)
+                    standings[b].add_result(2 - result)
+                    standings[a].pf += sa
+                    standings[b].pf += sb
+                    standings[a].pa += sb
+                    standings[b].pa += sa
+                if median:
+                    ordered = sorted(scores.values())
+                    n = len(ordered)
+                    # Twice the median, avoiding fractional-cent rounding.
+                    twice_median = ordered[(n - 1) // 2] + ordered[n // 2]
+                    for rid, score in scores.items():
+                        standings[rid].add_result(
+                            2 if 2 * score > twice_median else 1 if 2 * score == twice_median else 0
+                        )
+            else:
+                for a, b, sa, sb in pairs:
+                    games.append(Game(week, a, b, sa if week == live_week else None,
+                                      sb if week == live_week else None))
+    else:
+        history_complete = False
 
-    wins = {rid: standings[rid]["wins"] for rid in roster_ids}
-    max_wins = {rid: wins[rid] + games_left[rid] for rid in roster_ids}
+    # At the latest scored cutoff a full roster record is authoritative for
+    # commissioner-edited wins/losses. Never use today's record in a historical
+    # view, or a roster snapshot with more games played than the cutoff.
+    last_scored = settings.get("last_scored_leg")
+    if history_complete and last_scored is not None and through == int(last_scored):
+        expected = max(0, through - league_start + 1) * (2 if median else 1)
+        official = [r.get("settings") or {} for r in rosters]
+        if all(all(k in st for k in ("wins", "losses", "ties")) and
+               sum(int(st[k]) for k in ("wins", "losses", "ties")) == expected
+               for st in official):
+            for r, st in zip(rosters, official, strict=True):
+                table = standings[int(r["roster_id"])]
+                table.wins, table.losses, table.ties = (int(st[k]) for k in ("wins", "losses", "ties"))
+                # A synchronized finalized roster snapshot includes official
+                # cumulative scores. Use it only if no live week could have
+                # contributed provisional points to that snapshot.
+                if through == playoff_start - 1:
+                    for attr, key in (("pf", "fpts"), ("pa", "fpts_against")):
+                        if key in st and f"{key}_decimal" in st:
+                            setattr(table, attr, int(st[key]) * 100 + int(st.get(f"{key}_decimal") or 0))
 
-    def _status(rid: int, floor: float) -> str:
-        # Clinched: fewer than playoff_teams other teams can reach this floor.
-        threats = sum(1 for o in roster_ids if o != rid and max_wins[o] >= floor)
-        if threats < playoff_teams:
-            return "clinched"
-        # Eliminated: at least playoff_teams teams are guaranteed above this team.
-        locked_above = sum(
-            1 for o in roster_ids if o != rid and wins[o] > max_wins[rid]
-        )
-        if locked_above >= playoff_teams:
-            return "eliminated"
-        return "in_contention"
+    # Current score references are separate from the completed standings;
+    # only the live week's observed scores enter the "from now" thresholds.
+    if not any(g.live_a or g.live_b for g in games):
+        games = [Game(g.week, g.a, g.b) for g in games]
+    live_pf = dict.fromkeys(ids, 0)
+    live_pa = dict.fromkeys(ids, 0)
+    for g in games:
+        if g.live_a is not None and g.live_b is not None:
+            live_pf[g.a], live_pf[g.b] = g.live_a, g.live_b
+            live_pa[g.a], live_pa[g.b] = g.live_b, g.live_a
 
+    model = ScenarioSolver(standings, games, playoff_teams, divisions, median) if reason is None else None
     teams: list[dict[str, Any]] = []
-    for rid in roster_ids:
+    for rid in ids:
         st = standings[rid]
-        status = _status(rid, wins[rid])
-        # Magic number: smallest extra wins that flip the team to "clinched".
-        magic: int | None = None
-        if status != "clinched":
-            for extra in range(1, games_left[rid] + 1):
-                if _status_with_floor(rid, wins[rid] + extra, roster_ids, max_wins, playoff_teams):
-                    magic = extra
-                    break
+        left = max(0, playoff_start - max(through + 1, league_start)) * (2 if median else 1)
+        summary: dict[str, Any] = {"status": "unknown", "clinch_magic_number": None, "if_scores_hold": None}
+        if model is not None:
+            try:
+                summary = model.summary(rid)
+            except AnalysisLimit as exc:
+                summary["status_reason"] = str(exc)
+        user = rum.get(rid, {})
+        name = (user.get("metadata") or {}).get("team_name") or user.get("display_name") or f"Team {rid}"
         teams.append({
             **_name(rum, rid),
-            "wins": int(st["wins"]),
-            "losses": int(st["losses"]),
-            "ties": int(st["ties"]),
-            "points_for": round(st["points_for"], 2),
-            "games_remaining": games_left[rid],
-            "max_possible_wins": int(max_wins[rid]),
-            "status": status,
-            "clinch_magic_number": magic,
+            "display_name": name,
+            "wins": st.wins,
+            "losses": st.losses,
+            "ties": st.ties,
+            "points_for": st.pf / 100,
+            "points_against": st.pa / 100,
+            "reference_points_for": (st.pf + live_pf[rid]) / 100,
+            "reference_points_against": (st.pa + live_pa[rid]) / 100,
+            "games_remaining": left,
+            "max_possible_wins": st.wins + left,
+            "division": divisions.get(rid),
+            **summary,
         })
-    teams.sort(key=lambda t: (t["wins"], t["points_for"]), reverse=True)
+    teams.sort(key=lambda t: (-(2 * t["wins"] + t["ties"]), -t["points_for"], -t["points_against"], t["roster_id"]))
+    selected = roster_id if roster_id is not None else next(
+        (t["roster_id"] for t in teams if t["status"] == "in_contention"), teams[0]["roster_id"]
+    )
+    team = next(t for t in teams if t["roster_id"] == selected)
+    detail: dict[str, Any] = {"paths": [], "paths_complete": False}
+    path_reason = reason
+    if model is not None:
+        try:
+            detail = model.paths(selected, team["status"])
+        except AnalysisLimit as exc:
+            path_reason = str(exc)
+    # Thresholds are exact signed remaining-score differences needed to draw
+    # level with a rival; exceeding the PF threshold wins the primary
+    # tiebreaker, equality requires exceeding the PA threshold.
+    score_thresholds = [
+        {
+            "roster_id": rid,
+            "pf_delta_to_tie": (standings[rid].pf + live_pf[rid] -
+                                standings[selected].pf - live_pf[selected]) / 100,
+            "pa_delta_to_tie": (standings[rid].pa + live_pa[rid] -
+                                standings[selected].pa - live_pa[selected]) / 100,
+        }
+        for rid in ids if rid != selected
+    ] if history_complete else []
+    game_map = {(g.week, g.a, g.b): g for g in games}
+    events = []
+    if model is not None:
+        for event in model.events:
+            game = game_map.get((event.week, event.a, event.b)) if event.b is not None else None
+            events.append({
+                "week": event.week,
+                "roster_id": event.a,
+                "opponent_roster_id": event.b,
+                "current_points": game.live_a / 100 if game and game.live_a is not None else None,
+                "opponent_current_points": game.live_b / 100 if game and game.live_b is not None else None,
+            })
     return {
-        "through_week": current_week,
+        "through_week": through,
         "playoff_teams": playoff_teams,
         "playoff_start": playoff_start,
+        "standings_complete": history_complete,
+        "analysis_available": reason is None,
+        "analysis_reason": reason,
+        "division_count": division_count,
+        "median_enabled": median,
+        "live_week": live_week if any(g.live_a is not None and g.live_b is not None for g in games) else None,
+        "selected_roster_id": selected,
+        "events": events,
+        "score_thresholds": score_thresholds,
+        "path_reason": path_reason,
+        **detail,
         "teams": teams,
     }
-
-
-def _status_with_floor(
-    rid: int,
-    floor: float,
-    roster_ids: list[int],
-    max_wins: dict[int, float],
-    playoff_teams: int,
-) -> bool:
-    """True if a guaranteed win floor would clinch a playoff berth for ``rid``."""
-    threats = sum(1 for o in roster_ids if o != rid and max_wins[o] >= floor)
-    return threats < playoff_teams
 
 
 # ---------------------------------------------------------------------------
@@ -963,7 +1150,7 @@ FEATURES = [
     {"key": "live-win-probability", "title": "Live Win Probability", "description": "In-game odds that update as scores come in."},
     {"key": "projection-accuracy", "title": "Projection Accuracy", "description": "How close projections have tracked actual scores this season."},
     {"key": "what-if", "title": "What-If Simulator", "description": "Swap a starter and see the projected point and win-probability delta."},
-    {"key": "clinch-scenarios", "title": "Clinch & Elimination", "description": "Tiebreaker, clinch, and elimination scenarios with magic numbers."},
+    {"key": "clinch-scenarios", "title": "Clinch & Elimination", "description": "Exact conditional playoff qualification paths, tiebreakers, and clinch status."},
     {"key": "season-simulation", "title": "Season Simulation", "description": "Monte Carlo projection of final regular-season standings."},
     {"key": "playoff-odds", "title": "Playoff Odds", "description": "Playoff probability per team, with a week-by-week trend."},
     {"key": "championship-odds", "title": "Championship Odds", "description": "Title odds and a projected playoff bracket."},
