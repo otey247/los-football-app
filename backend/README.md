@@ -170,3 +170,63 @@ The email templates are in `./backend/app/email-templates/`. Here, there are two
 Before continuing, ensure you have the [MJML extension](https://github.com/mjmlio/vscode-mjml) installed in your VS Code.
 
 Once you have the MJML extension installed, you can create a new email template in the `src` directory. After creating the new email template and with the `.mjml` file open in your editor, open the command palette with `Ctrl+Shift+P` and search for `MJML: Export to HTML`. This will convert the `.mjml` file to a `.html` file and now you can save it in the build directory.
+
+## Playoff qualification scenarios
+
+In **Matchups → Clinch**, select a team to see the qualification paths for that
+roster. The existing endpoint is retained:
+
+```text
+GET /api/v1/matchup/clinch-scenarios?league_id=<id>&roster_id=<roster_id>&week=<week>
+```
+
+Both `roster_id` and `week` are optional. Without a roster, the endpoint
+selects the first team still in contention (or the first ranked team); without
+a week it follows the current NFL/league state. A historical week uses only
+scores finalized through that week; regular-season records stop before the
+league's configured playoff week.
+
+- `teams` preserves the record, remaining games, status and magic-number
+  fields. Status is proven over the shared schedule; `unknown` means the
+  inputs or solver are insufficient. A magic number is sufficient own wins
+  regardless of other feasible results, not a wins projection.
+- `events` defines the order of the path outcome string. Each character
+  is `W`, `L`, or `T` from the listed roster's perspective; `*` means
+  that result does not affect the path's qualification rule. A missing
+  opponent identifies a game against the league median. Paths are disjoint,
+  and any one qualifying path is sufficient.
+- A `guaranteed` path needs only the stated results. A `tiebreaker` path
+  also requires ranking sufficiently high among `record_tied` teams.
+  `record_ahead` lists teams with a strictly better record. For divisions,
+  each division winner takes an automatic spot and other teams compete for
+  the remaining spots. `score_thresholds` gives exact signed remaining
+  PF/PA changes (selected team minus rival) needed to draw level; strictly
+  exceeding the PF threshold wins on points for, while equality requires
+  higher PA. Exact PF and PA equality is unresolved.
+- `if_scores_hold` is available when every remaining matchup has a live
+  score (the final regular-season week). It is conditional on all scores
+  staying unchanged, not a forecast. Current scores can still change,
+  including negative scoring and commissioner/stat corrections.
+- The Z3 model uses integer hundredths and links every result, median game,
+  PF and PA to the same weekly final scores. It assumes no player-level
+  score bounds. It implements
+  [Sleeper automatic seeding](https://support.sleeper.com/en/articles/2203518-how-do-playoff-teams-get-determined)
+  and [league-median scoring](https://support.sleeper.com/en/articles/3971690-extra-game-each-week-against-league-median);
+  commissioner-defined custom playoff seeding is outside the API model.
+- Missing/incomplete schedule data or solver limits fail closed. Larger
+  schedules use a pruned outcome tree to avoid expanding irrelevant
+  games; a 19,683-node/vector budget and a 12-second request-local solver
+  budget bound computation. If the complete path set cannot be proved,
+  `paths_complete` is false and `path_reason` explains why; no partial list
+  is presented as complete. Independently proven team statuses remain valid.
+
+Run the deterministic engine and isolated FastAPI endpoint tests without
+a database, from the backend directory:
+
+```bash
+uv run pytest --noconftest tests/unit/test_playoff_paths.py -q
+```
+
+The existing `tests/api/routes/test_matchup.py` suite additionally checks
+endpoint compatibility. The frontend Playwright regression is
+`frontend/tests/matchups-clinch.spec.ts` (mocked league and API responses).

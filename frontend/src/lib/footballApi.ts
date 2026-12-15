@@ -1118,21 +1118,65 @@ export interface WhatIfResponse extends TeamRef {
   win_probability_delta?: number
 }
 
+export type ClinchStatus =
+  | "clinched"
+  | "eliminated"
+  | "in_contention"
+  | "unknown"
+
 export interface ClinchTeam extends TeamRef {
   wins: number
   losses: number
   ties: number
   points_for: number
+  points_against: number
+  reference_points_for: number
+  reference_points_against: number
   games_remaining: number
   max_possible_wins: number
-  status: "clinched" | "eliminated" | "in_contention"
+  status: ClinchStatus
+  status_reason?: string
   clinch_magic_number: number | null
+  if_scores_hold: ClinchStatus | null
+  division: number | null
+}
+
+export interface ClinchEvent {
+  week: number
+  roster_id: number
+  opponent_roster_id: number | null
+  current_points: number | null
+  opponent_current_points: number | null
+}
+
+export interface ClinchPath {
+  // One character per event: W/L/T from roster_id's perspective, * = irrelevant.
+  outcomes: string
+  qualification: "guaranteed" | "tiebreaker"
+  record_ahead: number[]
+  record_tied: number[]
 }
 
 export interface ClinchResponse {
   through_week: number
   playoff_teams: number
   playoff_start: number
+  standings_complete: boolean
+  analysis_available: boolean
+  analysis_reason: string | null
+  division_count: number
+  median_enabled: boolean
+  live_week: number | null
+  selected_roster_id: number
+  events: ClinchEvent[]
+  score_thresholds: {
+    roster_id: number
+    pf_delta_to_tie: number
+    pa_delta_to_tie: number
+  }[]
+  paths: ClinchPath[]
+  paths_complete: boolean
+  path_reason: string | null
   teams: ClinchTeam[]
 }
 
@@ -1279,10 +1323,11 @@ export const MatchupService = {
   async getClinchScenarios(
     leagueId?: string,
     week?: number,
+    rosterId?: number,
   ): Promise<ClinchResponse> {
     const res = await axios.get(
       `${getBaseUrl()}/api/v1/matchup/clinch-scenarios`,
-      { params: matchupParams(leagueId, week) },
+      { params: { ...matchupParams(leagueId, week), roster_id: rosterId } },
     )
     return res.data
   },

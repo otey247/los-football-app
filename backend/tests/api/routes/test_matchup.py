@@ -157,6 +157,10 @@ def test_clinch_scenarios(client: TestClient) -> None:
     assert r.status_code == 200
     body = r.json()
     assert body["playoff_teams"] == 2
+    assert body["through_week"] == 2
+    assert body["paths_complete"]
+    assert len(body["events"]) == 2
+    assert body["selected_roster_id"] in {1, 2, 3, 4}
     assert len(body["teams"]) == 4
     for t in body["teams"]:
         assert t["status"] in {"clinched", "eliminated", "in_contention"}
